@@ -1,0 +1,24 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "viralize-delivery",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "viralize-delivery",
+      "database_id": "COLE_AQUI_O_ID_REAL_DO_D1",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    { "binding": "MEDIA", "bucket_name": "viralize-delivery-media" }
+  ],
+  "triggers": { "crons": ["0 4 * * *"] }
+}

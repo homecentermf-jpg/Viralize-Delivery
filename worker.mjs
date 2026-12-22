@@ -1,0 +1,163 @@
+// Viralize Delivery Cloudflare — same-origin API; no database credentials in browser.
+const te=new TextEncoder(), uuid=()=>crypto.randomUUID(), now=()=>new Date().toISOString();
+const DAY=86400000, SESSION_AGE=7*DAY, MAX_IMAGE=3*1024*1024;
+const json=(v,status=200,headers={})=>new Response(JSON.stringify(v),{status,headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff',...headers}});
+class ApiError extends Error{constructor(message,status=400){super(message);this.status=status}}
+const err=(message,status)=>{throw new ApiError(message,status)};
+const db=(env,sql,...params)=>env.DB.prepare(sql).bind(...params);
+const one=(env,sql,...params)=>db(env,sql,...params).first();
+const all=async(env,sql,...params)=>(await db(env,sql,...params).all()).results||[];
+const run=(env,sql,...params)=>db(env,sql,...params).run();
+const changes=r=>Number(r?.meta?.changes||0);
+const random=n=>Array.from(crypto.getRandomValues(new Uint8Array(n)),b=>b.toString(16).padStart(2,'0')).join('');
+const hex=b=>Array.from(new Uint8Array(b),v=>v.toString(16).padStart(2,'0')).join('');
+const sha=async(v)=>hex(await crypto.subtle.digest('SHA-256',te.encode(v)));
+function equal(a,b){if(typeof a!=='string'||typeof b!=='string'||a.length!==b.length)return false;let x=0;for(let i=0;i<a.length;i++)x|=a.charCodeAt(i)^b.charCodeAt(i);return x===0}
+function validateSecrets(env){if(typeof env.AUTH_SECRET!=='string'||env.AUTH_SECRET.length<32)err('Configure o Secret AUTH_SECRET (mínimo 32 caracteres aleatórios).',503)}
+async function keyHash(env,email,key){validateSecrets(env);const k=await crypto.subtle.importKey('raw',te.encode(env.AUTH_SECRET),{name:'HMAC',hash:'SHA-256'},false,['sign']);return hex(await crypto.subtle.sign('HMAC',k,te.encode('vd-access-v1:'+email+':'+key)))}
+function text(v,max=100,required=false){if(typeof v!=='string')err('Campo de texto inválido');v=v.trim();if(v.length>max||(required&&!v.length))err('Campo inválido ou muito longo');return v}
+function email(v){v=text(v,254,true).toLowerCase();if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v))err('E-mail inválido');return v}
+function phone(v,required=true){const n=text(v,30,required).replace(/\D/g,'');if((n.length<10&&required)||n.length>15)err('WhatsApp inválido');return n}
+function num(v,max=100000){if(typeof v!=='number'||!Number.isFinite(v)||v<0||v>max)err('Valor inválido');return Math.round(v*100)/100}
+function int(v,max=100000){if(!Number.isInteger(v)||v<0||v>max)err('Número inteiro inválido');return v}
+function bool(v){if(v===true||v===1)return 1;if(v===false||v===0)return 0;err('Valor booleano inválido')}
+function id(v){if(typeof v!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v))err('Identificador inválido');return v}
+function slug(v){v=text(v,50,true);if(!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(v)||['painel','pedido','setup','api'].includes(v))err('Link inválido ou reservado');return v}
+function list(v,max=40){if(!Array.isArray(v)||v.length>max)err('Lista inválida');return v}
+const fields={stores:['name','slug','whatsapp','plan','description','logo_url','banner_url','color','address','eta','active','is_open','delivery_enabled','pickup_enabled','default_fee','min_order','payment_methods'],categories:['name','position'],products:['name','description','price','position','category_id','active','image_url','options'],zones:['name','fee']};
+function imageUrl(v,storeId,origin){v=text(v,2000);if(!v)return '';let u;try{u=new URL(v,origin)}catch{err('URL de imagem inválida')}if(u.protocol!=='https:'&&u.origin!==origin)err('Use uma URL HTTPS');if(u.origin===origin&&u.pathname.startsWith('/api/media/')&&!u.pathname.startsWith('/api/media/'+storeId+'/'))err('Imagem pertence a outra empresa',403);return u.href}
+function sanitize(table,body,storeId,origin,isAdmin=false,create=false){if(!body||typeof body!=='object'||Array.isArray(body))err('Dados inválidos');const ret={};for(const k of fields[table]){if(!Object.hasOwn(body,k))continue;const v=body[k];switch(k){
+case 'name':ret[k]=text(v,table==='categories'?70:100,true);break;
+case 'slug':if(!isAdmin)err('Campo reservado à Viralize',403);ret[k]=slug(v);break;
+case 'plan':if(!isAdmin)err('Campo reservado à Viralize',403);if(!['Básico','Pro','Premium'].includes(v))err('Plano inválido');ret[k]=v;break;
+case 'active':if(table==='stores'&&!isAdmin)err('Campo reservado à Viralize',403);ret[k]=bool(v);break;
+case 'whatsapp':ret[k]=phone(v);break;
+case 'description':ret[k]=text(v,400);break;
+case 'logo_url':case 'banner_url':case 'image_url':ret[k]=imageUrl(v,storeId,origin);break;
+case 'color':if(!/^#[a-fA-F0-9]{6}$/.test(v))err('Cor inválida');ret[k]=v;break;
+case 'address':ret[k]=text(v,250);break;
+case 'eta':ret[k]=text(v,60);break;
+case 'is_open':case 'delivery_enabled':case 'pickup_enabled':ret[k]=bool(v);break;
+case 'default_fee':case 'min_order':case 'price':case 'fee':ret[k]=num(v);break;
+case 'position':ret[k]=int(v,100000);break;
+case 'category_id':ret[k]=v===null||v===''?null:id(v);break;
+case 'payment_methods':{const p=list(v,20).map(x=>text(x,80,true));if(!p.length)err('Informe uma forma de pagamento');ret[k]=JSON.stringify([...new Set(p)]);break}
+case 'options':{const opts=list(v).map(x=>({name:text(x?.name,100,true),price:num(x?.price,10000)}));if(new Set(opts.map(x=>x.name)).size!==opts.length)err('Adicionais duplicados');ret[k]=JSON.stringify(opts);break}
+}}if(create&&!ret.name)err('Nome obrigatório');if(create&&table==='stores'&&(!ret.slug||!ret.whatsapp))err('Link e WhatsApp obrigatórios');if(create&&table==='products'&&ret.price===undefined)err('Preço obrigatório');if(create&&table==='zones'&&ret.fee===undefined)err('Taxa obrigatória');return ret}
+function decode(row){if(!row)return null;const out={...row};for(const k of ['options','payment_methods','items'])if(typeof out[k]==='string'){try{out[k]=JSON.parse(out[k])}catch{out[k]=[]}}return out}
+function publicStore(s){const r=decode(s);delete r.plan;delete r.created_at;return r}
+function filter(url,k){const v=url.searchParams.get(k);if(!v?.startsWith('eq.'))err('Filtro obrigatório: '+k);return id(v.slice(3))}
+async function body(req){const len=Number(req.headers.get('Content-Length')||0);if(len>500000)err('Requisição muito grande',413);const t=await req.text();if(t.length>500000)err('Requisição muito grande',413);try{const v=JSON.parse(t||'{}');if(!v||Array.isArray(v)||typeof v!=='object')err('Dados inválidos');return v}catch(e){if(e instanceof ApiError)throw e;err('JSON inválido')}}
+function cookie(req){const v=req.headers.get('Cookie')?.match(/(?:^|;\s*)__Host-vd_session=([0-9a-f]{64})(?:;|$)/);return v?.[1]||''}
+const sessionCookie=t=>'__Host-vd_session='+t+'; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age='+Math.floor(SESSION_AGE/1000);
+const clearCookie='__Host-vd_session=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0';
+async function getUser(env,req,required=true){const token=cookie(req);if(!token){if(required)err('Entre no painel.',401);return null}
+ const u=await one(env,'SELECT u.id,u.email,u.role,s.token_hash FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?',await sha(token),Date.now());if(!u&&required)err('Sessão expirada. Entre novamente.',401);return u}
+async function newSession(env,user){const token=random(32);await run(env,'INSERT INTO sessions(token_hash,user_id,expires_at) VALUES (?,?,?)',await sha(token),user.id,Date.now()+SESSION_AGE);return token}
+function admin(u){if(u.role!=='admin')err('Acesso reservado à Viralize',403)}
+async function canManage(env,u,sid){if(u.role==='admin'){if(!await one(env,'SELECT id FROM stores WHERE id=?',sid))err('Empresa não encontrada',404);return}if(!await one(env,'SELECT 1 FROM store_members WHERE store_id=? AND user_id=?',sid,u.id))err('Acesso negado',403)}
+async function rate(env,key,limit,seconds){const h=await sha(key),t=Math.floor(Date.now()/1000);const row=await one(env,`INSERT INTO auth_attempts(key_hash,window_start,count) VALUES(?,?,1)
+ON CONFLICT(key_hash) DO UPDATE SET count=CASE WHEN window_start<=? THEN 1 ELSE count+1 END,window_start=CASE WHEN window_start<=? THEN excluded.window_start ELSE window_start END RETURNING count`,h,t,t-seconds,t-seconds);if(row.count>limit)err('Muitas tentativas. Aguarde alguns minutos.',429)}
+const ip=req=>req.headers.get('CF-Connecting-IP')||'unknown';
+async function auth(env,req,path){validateSecrets(env);
+ if(path==='session'&&req.method==='GET'){const u=await getUser(env,req,false);return json({authenticated:!!u,admin:u?.role==='admin'})}
+ if(req.method!=='POST')err('Método inválido',405);
+ if(path==='logout'){const u=await getUser(env,req,false);if(u)await run(env,'DELETE FROM sessions WHERE token_hash=?',u.token_hash);return json({ok:true},200,{'Set-Cookie':clearCookie})}
+ const b=await body(req);
+ if(path==='setup'){
+  await rate(env,'setup:'+ip(req),6,300);if(!env.BOOTSTRAP_KEY||env.BOOTSTRAP_KEY.length<24)err('Configure o Secret BOOTSTRAP_KEY antes da instalação.',503);
+  const supplied=text(b.bootstrap_key,256,true);if(!equal(await sha(supplied),await sha(env.BOOTSTRAP_KEY)))err('Código de instalação inválido',403);
+  if(await one(env,"SELECT 1 FROM users WHERE role='admin'"))err('Administrador já criado. Use o painel.',409);
+  const e=email(b.email),key=random(24),user={id:uuid(),email:e,role:'admin'};
+  try{await run(env,'INSERT INTO users(id,email,password_hash,role,created_at) VALUES(?,?,?,?,?)',user.id,e,await keyHash(env,e,key),'admin',now())}catch{err('Administrador já criado ou e-mail em uso.',409)}
+  const token=await newSession(env,user);return json({authenticated:true,access_key:key,email:e},201,{'Set-Cookie':sessionCookie(token)});
+ }
+ if(path==='signin'){const e=email(b.email),key=text(b.access_key,100,true);await rate(env,'login-ip:'+ip(req),30,300);await rate(env,'login-email:'+e,8,300);const u=await one(env,'SELECT id,email,password_hash,role FROM users WHERE email=?',e);const hash=await keyHash(env,e,key);if(!u||!equal(u.password_hash,hash))err('E-mail ou chave inválida',401);const token=await newSession(env,u);return json({authenticated:true,admin:u.role==='admin'},200,{'Set-Cookie':sessionCookie(token)})}
+ if(path==='rotate'){const u=await getUser(env,req);await rate(env,'rotate:'+u.id,8,300);const old=text(b.access_key,100,true),record=await one(env,'SELECT password_hash FROM users WHERE id=?',u.id);if(!equal(record.password_hash,await keyHash(env,u.email,old)))err('Chave atual inválida',401);const key=random(24);await env.DB.batch([db(env,'UPDATE users SET password_hash=? WHERE id=?',await keyHash(env,u.email,key),u.id),db(env,'DELETE FROM sessions WHERE user_id=? AND token_hash<>?',u.id,u.token_hash)]);return json({access_key:key})}
+ err('Rota não encontrada',404)
+}
+async function menu(env,s){const st=await one(env,'SELECT * FROM stores WHERE slug=? AND active=1',slug(s));if(!st)return null;const [categories,products,zones]=await Promise.all([all(env,'SELECT * FROM categories WHERE store_id=? ORDER BY position,name',st.id),all(env,'SELECT * FROM products WHERE store_id=? AND active=1 ORDER BY position,name',st.id),all(env,'SELECT * FROM zones WHERE store_id=? ORDER BY name',st.id)]);return{store:publicStore(st),categories,products:products.map(decode),zones}}
+const cents=v=>Math.round(num(Number(v))*100);
+async function placeOrder(env,req,b){const s=await one(env,'SELECT * FROM stores WHERE slug=? AND active=1 AND is_open=1',slug(b.p_slug));if(!s)err('Estabelecimento fechado ou indisponível');
+ const o=b.p_order;if(!o||typeof o!=='object')err('Pedido inválido');const customer=text(o.customer_name,100,true),ph=phone(o.customer_phone),mode=o.fulfillment;const orderId=o.request_id?id(o.request_id):uuid();const earlier=await one(env,'SELECT * FROM orders WHERE id=?',orderId);if(earlier){if(earlier.store_id!==s.id||earlier.customer_phone!==ph)err('Identificador de pedido inválido',409);return decode(earlier);}
+ if(!['delivery','pickup'].includes(mode)||mode==='delivery'&&!s.delivery_enabled||mode==='pickup'&&!s.pickup_enabled)err('Modalidade indisponível');
+ const pm=decode(s).payment_methods,pay=text(o.payment,80,true);if(!pm.includes(pay))err('Forma de pagamento indisponível');
+ await rate(env,'order-ip:'+ip(req)+':'+s.id,25,300);
+ let zone=null,fee=0,addr='';if(mode==='delivery'){addr=text(o.address,250,true);if(addr.length<5)err('Informe o endereço completo');
+ if(o.zone_id){const z=await one(env,'SELECT * FROM zones WHERE id=? AND store_id=?',id(o.zone_id),s.id);if(!z)err('Bairro não atendido');zone=z.id;fee=cents(z.fee)}
+ else{if(await one(env,'SELECT 1 FROM zones WHERE store_id=? LIMIT 1',s.id))err('Selecione um bairro');fee=cents(s.default_fee)}}
+ const ls=list(o.items,50);if(!ls.length)err('Carrinho vazio');let subtotal=0;const items=[];
+ // One indexed store query, not one DB query per cart item.
+ const productIds=[...new Set(ls.map(x=>id(x.product_id)))];const products=await all(env,'SELECT * FROM products WHERE store_id=? AND active=1 AND id IN ('+productIds.map(()=>'?').join(',')+')',s.id,...productIds);
+ for(const ln of ls){const p=decode(products.find(x=>x.id===ln.product_id));if(!p)err('Produto indisponível');const qty=int(ln.qty,20);if(qty<1)err('Quantidade inválida');const names=list(ln.extras||[],40).map(x=>text(x,100,true));if(new Set(names).size!==names.length)err('Adicional duplicado');const extras=names.map(n=>{const x=p.options.find(v=>v.name===n);if(!x)err('Adicional indisponível');return x});subtotal+=qty*(cents(p.price)+extras.reduce((n,x)=>n+cents(x.price),0));items.push({product_id:p.id,name:p.name,price:p.price,qty,extras,note:text(ln.note||'',250)});}
+ if(subtotal<cents(s.min_order))err('Pedido abaixo do valor mínimo');
+ const token=uuid(),timestamp=now(),code=random(4).toUpperCase(),notes=text(o.notes||'',300),since=new Date(Date.now()-300000).toISOString();
+ let result;try{result=await run(env,`INSERT INTO orders(id,store_id,tracking_token,code,created_at,updated_at,customer_name,customer_phone,fulfillment,zone_id,address,payment,notes,items,subtotal,delivery_fee,total)
+ SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE
+ EXISTS(SELECT 1 FROM stores WHERE id=? AND active=1 AND is_open=1)
+ AND (SELECT count(*) FROM orders WHERE store_id=? AND customer_phone=? AND created_at>?)<5`,
+ orderId,s.id,token,code,timestamp,timestamp,customer,ph,mode,zone,addr,pay,notes,JSON.stringify(items),subtotal/100,fee/100,(subtotal+fee)/100,s.id,s.id,ph,since)}catch(e){const existing=await one(env,'SELECT * FROM orders WHERE id=? AND store_id=? AND customer_phone=?',orderId,s.id,ph);if(existing)return decode(existing);throw e}
+ if(!changes(result))err('Loja indisponível ou muitas tentativas de pedido.',429);
+ return decode(await one(env,'SELECT * FROM orders WHERE id=?',orderId))
+}
+async function rpc(env,req,path){if(req.method!=='POST')err('Método inválido',405);const b=await body(req);
+ if(path==='vd_public_menu')return json(await menu(env,b.p_slug));
+ if(path==='vd_place_order')return json(await placeOrder(env,req,b),201);
+ if(path==='vd_track_order'){const o=decode(await one(env,'SELECT code,status,fulfillment,total,items FROM orders WHERE tracking_token=?',id(b.p_token)));if(!o)return json(null);o.items=o.items.map(i=>({name:i.name,qty:i.qty}));return json(o)}
+ const u=await getUser(env,req);
+ if(path==='vd_my_access'){const stores=u.role==='admin'?await all(env,'SELECT * FROM stores ORDER BY name'):await all(env,'SELECT s.* FROM stores s JOIN store_members m ON m.store_id=s.id WHERE m.user_id=? ORDER BY s.name',u.id);return json({admin:u.role==='admin',stores:stores.map(decode)})}
+ if(path==='vd_assign_owner'){admin(u);const sid=id(b.p_store),e=email(b.p_email);await canManage(env,u,sid);let user=await one(env,'SELECT id,email,role FROM users WHERE email=?',e);if(user?.role==='admin')err('Use uma conta de empresário diferente da conta administradora.');let key=null;
+  if(!user){user={id:uuid(),email:e};key=random(24);await env.DB.batch([db(env,'INSERT INTO users(id,email,password_hash,role,created_at) VALUES(?,?,?,?,?)',user.id,e,await keyHash(env,e,key),'owner',now()),db(env,'INSERT INTO store_members(store_id,user_id) VALUES(?,?)',sid,user.id)])}
+  else{await run(env,'INSERT OR IGNORE INTO store_members(store_id,user_id) VALUES(?,?)',sid,user.id);if(b.reset_key===true){key=random(24);await env.DB.batch([db(env,'UPDATE users SET password_hash=? WHERE id=? AND role=?',await keyHash(env,e,key),user.id,'owner'),db(env,'DELETE FROM sessions WHERE user_id=?',user.id)])}}
+  return json({email:e,access_key:key,linked:true})
+ }
+ if(path==='vd_members'){admin(u);const sid=id(b.p_store);await canManage(env,u,sid);return json(await all(env,'SELECT u.email,u.id FROM users u JOIN store_members m ON m.user_id=u.id WHERE m.store_id=?',sid))}
+ if(path==='vd_revoke_owner'){admin(u);const sid=id(b.p_store),who=id(b.p_user);await canManage(env,u,sid);await run(env,'DELETE FROM store_members WHERE store_id=? AND user_id=?',sid,who);return json({ok:true})}
+ err('Rota não encontrada',404)
+}
+async function maybeDeleteMedia(env,oldUrl,sid){if(!env.MEDIA||!oldUrl)return;try{const u=new URL(oldUrl),prefix='/api/media/'+sid+'/';if(!u.pathname.startsWith(prefix))return;const key=u.pathname.slice('/api/media/'.length);if(!await one(env,'SELECT 1 FROM media WHERE key=? AND store_id=?',key,sid))return;const suffix='%/api/media/'+key;const ref=await one(env,'SELECT 1 FROM stores WHERE id=? AND (logo_url LIKE ? OR banner_url LIKE ?) UNION ALL SELECT 1 FROM products WHERE store_id=? AND image_url LIKE ? LIMIT 1',sid,suffix,suffix,sid,suffix);if(!ref){await env.MEDIA.delete(key);await run(env,'DELETE FROM media WHERE key=? AND store_id=?',key,sid)}}catch(e){console.warn('Limpeza de mídia pendente')}}
+async function dataApi(env,req,url,table){const u=await getUser(env,req);if(![...Object.keys(fields),'orders'].includes(table))err('Tabela não encontrada',404);
+ if(req.method==='GET'){const sid=filter(url,table==='stores'?'id':'store_id');await canManage(env,u,sid);let rs;if(table==='stores')rs=await all(env,'SELECT * FROM stores WHERE id=?',sid);
+ else if(table==='orders'){const since=url.searchParams.get('since');if(since&&/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(since))rs=await all(env,'SELECT * FROM orders WHERE store_id=? AND updated_at>=? ORDER BY updated_at DESC LIMIT 300',sid,since);else rs=await all(env,'SELECT * FROM orders WHERE store_id=? ORDER BY created_at DESC LIMIT 300',sid)}
+ else rs=await all(env,'SELECT * FROM '+table+' WHERE store_id=?',sid);return json(rs.map(decode))}
+ if(req.method==='POST'){if(table==='orders')err('Use o cardápio para criar pedidos',405);const b=await body(req),rowId=uuid(),sid=table==='stores'?rowId:id(b.store_id);if(table==='stores')admin(u);else await canManage(env,u,sid);const v=sanitize(table,b,sid,url.origin,u.role==='admin',true);if(table==='stores'){v.id=rowId;v.created_at=now()}else{v.id=rowId;v.store_id=sid}if(v.category_id&&!await one(env,'SELECT id FROM categories WHERE id=? AND store_id=?',v.category_id,sid))err('Categoria inválida');const cols=Object.keys(v);try{await run(env,'INSERT INTO '+table+'('+cols.join(',')+') VALUES('+cols.map(()=>'?').join(',')+')',...Object.values(v))}catch(e){if(String(e).includes('UNIQUE'))err('Registro ou link já existe',409);throw e}return json([decode(await one(env,'SELECT * FROM '+table+' WHERE id=?',rowId))],201)}
+ if(!['PATCH','DELETE'].includes(req.method))err('Método inválido',405);
+ const rowId=filter(url,'id'),old=await one(env,'SELECT * FROM '+table+' WHERE id=?',rowId);if(!old)err('Registro não encontrado',404);const sid=table==='stores'?old.id:old.store_id;await canManage(env,u,sid);
+ if(req.method==='DELETE'){if(!['categories','products','zones'].includes(table))err('Exclusão não permitida',405);await run(env,'DELETE FROM '+table+' WHERE id=? AND store_id=?',rowId,sid);if(table==='products')await maybeDeleteMedia(env,old.image_url,sid);return json({ok:true})}
+ const b=await body(req);
+ if(table==='orders'){const status=b.status,allowed={new:['accepted','cancelled'],accepted:['preparing','cancelled'],preparing:['ready','cancelled'],ready:[old.fulfillment==='pickup'?'delivered':'out','cancelled'],out:['delivered','cancelled'],delivered:[],cancelled:[]};if(status===old.status)return json([decode(old)]);if(!allowed[old.status]?.includes(status))err('Transição de status inválida');const r=await run(env,'UPDATE orders SET status=?,updated_at=? WHERE id=? AND store_id=? AND status=?',status,now(),rowId,sid,old.status);if(!changes(r))err('Pedido atualizado por outra pessoa. Recarregue.',409);return json([decode(await one(env,'SELECT * FROM orders WHERE id=?',rowId))])}
+ const v=sanitize(table,b,sid,url.origin,u.role==='admin');if(v.category_id&&!await one(env,'SELECT id FROM categories WHERE id=? AND store_id=?',v.category_id,sid))err('Categoria inválida');
+ if(table==='stores'&&!(v.delivery_enabled??old.delivery_enabled)&&!(v.pickup_enabled??old.pickup_enabled))err('Ative entrega ou retirada');const cols=Object.keys(v);if(!cols.length)err('Nenhum campo válido');try{await run(env,'UPDATE '+table+' SET '+cols.map(k=>k+'=?').join(',')+' WHERE id=?'+(table==='stores'?'':' AND store_id=?'),...Object.values(v),rowId,...(table==='stores'?[]:[sid]))}catch(e){if(String(e).includes('UNIQUE'))err('Registro ou link já existe',409);throw e}
+ for(const k of ['image_url','logo_url','banner_url'])if(k in v&&old[k]!==v[k])await maybeDeleteMedia(env,old[k],sid);
+ return json([decode(await one(env,'SELECT * FROM '+table+' WHERE id=?',rowId))])
+}
+function validImage(buffer,type){const a=new Uint8Array(buffer);const asc=(i,n)=>String.fromCharCode(...a.slice(i,i+n));return type==='image/jpeg'?a[0]===255&&a[1]===216&&a[2]===255:type==='image/png'?a[0]===137&&asc(1,3)==='PNG':type==='image/webp'?asc(0,4)==='RIFF'&&asc(8,4)==='WEBP':type==='image/gif'?asc(0,6)==='GIF87a'||asc(0,6)==='GIF89a':false}
+async function mediaApi(env,req,url,rest){if(!env.MEDIA)err('Bucket R2 não configurado (binding MEDIA).',503);
+ const [sid,file,...tail]=rest.split('/');id(sid);if(tail.length)err('Caminho inválido');
+ if(req.method==='GET'){if(!file||!/^[0-9a-f-]{36}\.(jpg|png|webp|gif)$/.test(file))err('Imagem inválida',404);const o=await env.MEDIA.get(sid+'/'+file);if(!o)err('Imagem não encontrada',404);return new Response(o.body,{headers:{'Content-Type':o.httpMetadata?.contentType||'application/octet-stream','Cache-Control':'public, max-age=86400, immutable','X-Content-Type-Options':'nosniff'}})}
+ if(req.method!=='POST'||file)err('Método inválido',405);const u=await getUser(env,req);await canManage(env,u,sid);
+ const type=req.headers.get('Content-Type')?.split(';')[0],ext={'image/jpeg':'jpg','image/png':'png','image/webp':'webp','image/gif':'gif'}[type];if(!ext)err('Use JPEG, PNG, WebP ou GIF');
+ if(Number(req.headers.get('Content-Length')||0)>MAX_IMAGE)err('Imagem acima de 3 MB',413);const buffer=await req.arrayBuffer();if(buffer.byteLength>MAX_IMAGE||!validImage(buffer,type))err('Imagem inválida ou grande demais',413);
+ const key=sid+'/'+uuid()+'.'+ext;const r=await run(env,`INSERT INTO media(key,store_id,created_at,bytes) SELECT ?,?,?,? WHERE (SELECT coalesce(sum(bytes),0) FROM media WHERE store_id=?)+?<=104857600`,key,sid,now(),buffer.byteLength,sid,buffer.byteLength);if(!changes(r))err('Limite de mídia da empresa atingido (100 MB).',413);
+ try{await env.MEDIA.put(key,buffer,{httpMetadata:{contentType:type}})}catch(e){await run(env,'DELETE FROM media WHERE key=?',key);throw e}
+ return json({url:url.origin+'/api/media/'+key},201)
+}
+async function usage(env,req){const u=await getUser(env,req);admin(u);const rows=await all(env,'SELECT s.id,s.name,coalesce(m.bytes,0) bytes,coalesce(m.n,0) images FROM stores s LEFT JOIN (SELECT store_id,sum(bytes) bytes,count(*) n FROM media GROUP BY store_id) m ON m.store_id=s.id ORDER BY s.name');return json(rows)}
+async function cleanup(env){await env.DB.batch([db(env,'DELETE FROM sessions WHERE expires_at<=?',Date.now()),db(env,'DELETE FROM auth_attempts WHERE window_start<?',Math.floor(Date.now()/1000)-DAY/1000)]);if(!env.MEDIA)return;const orphans=await all(env,`SELECT m.key,m.store_id FROM media m WHERE m.created_at<?
+ AND NOT EXISTS(SELECT 1 FROM stores s WHERE s.id=m.store_id AND (s.logo_url LIKE '%/api/media/'||m.key OR s.banner_url LIKE '%/api/media/'||m.key))
+ AND NOT EXISTS(SELECT 1 FROM products p WHERE p.store_id=m.store_id AND p.image_url LIKE '%/api/media/'||m.key) LIMIT 100`,new Date(Date.now()-7*DAY).toISOString());
+ for(const m of orphans){try{await env.MEDIA.delete(m.key);await run(env,'DELETE FROM media WHERE key=?',m.key)}catch{console.warn('Limpeza R2 pendente')}}
+}
+export default {
+ async fetch(req,env){const url=new URL(req.url);if(!url.pathname.startsWith('/api/'))return env.ASSETS.fetch(req);try{if(!env.DB)err('Banco D1 não vinculado (DB).',503);
+  if(!['GET','HEAD'].includes(req.method)){const origin=req.headers.get('Origin');if(origin!==url.origin)err('Origem inválida',403)}
+  const path=url.pathname.slice(5);
+  if(path.startsWith('auth/'))return await auth(env,req,path.slice(5));
+  if(path.startsWith('rpc/'))return await rpc(env,req,path.slice(4));
+  if(path.startsWith('data/'))return await dataApi(env,req,url,path.slice(5));
+  if(path.startsWith('media/'))return await mediaApi(env,req,url,path.slice(6));
+  if(path==='usage'&&req.method==='GET')return await usage(env,req);
+  err('Rota não encontrada',404);
+ }catch(e){if(e instanceof ApiError)return json({message:e.message},e.status);console.error('API error',String(e?.message||e));return json({message:'Erro interno. Confira o banco e os bindings no Cloudflare.'},500)}},
+ async scheduled(event,env,ctx){ctx.waitUntil(cleanup(env))}
+};
