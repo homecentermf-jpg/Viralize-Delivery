@@ -13,7 +13,7 @@
     {
       "binding": "DB",
       "database_name": "viralize-delivery",
-      "database_id": "COLE_AQUI_O_ID_REAL_DO_D1",
+      "database_id": "8dd357cc-7afc-4d45-8dae-7f3c10c5469e",
       "migrations_dir": "migrations"
     }
   ],
