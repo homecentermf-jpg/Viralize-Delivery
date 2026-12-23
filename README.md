@@ -1,6 +1,30 @@
-# VIRALIZE DELIVERY V3 — Cloudflare D1 + R2 | E-mail e senha ⚡
+# VIRALIZE DELIVERY V4 — Cloudflare D1 + R2 | Produtos personalizáveis ⚡
 
 Versão independente do Supabase. O sistema frontend continua em `public/`; o Worker implementa a API, autenticação e armazenamento. Um único projeto atende várias empresas.
+
+## Atualização V4 (para o projeto V3 já instalado)
+
+**Este ZIP contém somente os arquivos de atualização.** No GitHub, carregue seu conteúdo na raiz do mesmo repositório e substitua os arquivos correspondentes. Não apague os outros arquivos e **mantenha seu wrangler.jsonc**, o D1, o R2 e os Secrets de produção. Aguarde o deploy e recarregue o painel. Não há migração SQL: o novo formato é armazenado no campo JSON de opções que já existia. Produtos e pedidos anteriores continuam legíveis. O login por e-mail e senha da V3 é mantido.
+
+### Cadastrar uma pizza
+
+1. No painel do empresário, abra Produtos > Novo produto.
+2. Informe o nome (ex. Pizza), o tamanho (P, M, G etc.) e o preço base. Cadastre um produto para cada tamanho. Se o preço final depender somente dos sabores, o preço base é zero.
+3. Em Personalização do produto, clique em + Sabores de pizza. Informe o mínimo e máximo de sabores para esse tamanho. Mínimo 1 / máximo 2 permite um ou dois; mínimo 2 / máximo 2 exige dois. Cadastre cada sabor, um por linha, no formato `Calabresa | 40,00`.
+4. Selecione a cobrança do grupo: maior valor (ex. R$ 40 e R$ 48 = R$ 48), média (R$ 44 no exemplo) ou soma. A cobrança do grupo é adicionada ao preço base.
+5. Crie outros grupos, como Bordas (mínimo 0, máximo 1), e cadastre suas opções. Salve.
+
+### Cadastrar um prato montável
+
+No produto Monte seu macarrão ou Monte seu açaí, defina o preço base. Crie quantos grupos forem necessários, por exemplo Massa (1–1), Molhos (1–2), Ingredientes (0–5), Proteína (1–2). Escolha como cobrar cada grupo. Opções gratuitas podem ser inseridas apenas com seu nome. O cliente poderá marcar opções diferentes até o máximo; se o mínimo não for atingido o pedido não é aceito. Ingredientes não podem ser repetidos dentro do mesmo grupo.
+
+Os nomes, sabores, limites, preços e quantidades são configurados por produto. Limites técnicos: até 12 grupos, 60 opções diferentes por grupo, 200 opções de grupos ao todo e 40 adicionais avulsos por produto. Um produto pode ter zero grupos para funcionar da maneira tradicional.
+
+O cliente visualiza o total calculado conforme as escolhas. O servidor valida as opções e recalcula os valores, em vez de confiar no preço enviado pelo navegador. Os pedidos salvam o tamanho, as opções e os valores da compra, inclusive quando o empresário editar posteriormente os produtos. O painel, o WhatsApp (envio manual pelo cliente) e o acompanhamento mostram os sabores e ingredientes.
+
+**Validação V4:** testes locais automatizados de configuração, cálculo de valor maior/média/soma, pedido de pizza, escolha de cinco ingredientes, limites e tentativas inválidas, compatibilidade V3, autenticação e isolamento de empresas passaram. O deploy no seu Cloudflare e o teste visual em um navegador real ainda precisam ser feitos.
+
+## Instruções anteriores (somente para quem ainda utiliza V2)
 
 ## Atualização da sua instalação V2 (já publicada)
 

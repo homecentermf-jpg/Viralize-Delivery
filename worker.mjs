@@ -31,6 +31,33 @@ function bool(v){if(v===true||v===1)return 1;if(v===false||v===0)return 0;err('V
 function id(v){if(typeof v!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v))err('Identificador inválido');return v}
 function slug(v){v=text(v,50,true);if(!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(v)||['painel','pedido','setup','api'].includes(v))err('Link inválido ou reservado');return v}
 function list(v,max=40){if(!Array.isArray(v)||v.length>max)err('Lista inválida');return v}
+// V4 stores the new configuration in the existing JSON options column.
+function optionList(v,max=60){const opts=list(v,max).map(x=>({name:text(x?.name,100,true),price:num(x?.price,10000)}));if(new Set(opts.map(x=>x.name.toLowerCase())).size!==opts.length)err('Opções duplicadas');return opts}
+function productOptions(v){
+ if(Array.isArray(v))return optionList(v,40);
+ if(!v||typeof v!=='object'||v.version!==2)err('Configuração de opções inválida');
+ const size=text(v.size||'',40),extras=optionList(v.extras||[],40),groups=list(v.groups||[],12).map(g=>{
+  const name=text(g?.name,80,true),min=int(g?.min,60),max=int(g?.max,60),rule=g?.rule,items=optionList(g?.items,60);
+  if(!['sum','highest','average'].includes(rule)||max<1||min>max||max>items.length)err('Limites inválidos no grupo '+name);
+  return{name,min,max,rule,items};
+ });
+ if(new Set(groups.map(g=>g.name.toLowerCase())).size!==groups.length)err('Nomes de grupos duplicados');
+ if(groups.reduce((n,g)=>n+g.items.length,0)>200)err('Limite de 200 opções por produto');
+ return {version:2,size,extras,groups};
+}
+function config(p){return Array.isArray(p.options)?{size:'',extras:p.options,groups:[]}:(p.options||{size:'',extras:[],groups:[]})}
+function productLabel(p){const size=config(p).size;return p.name+(size?' · '+size:'')}
+function orderChoices(p,v){
+ const groups=config(p).groups||[],requested=list(v||[],12),byName=new Map();
+ for(const r of requested){const name=text(r?.group,80,true);if(byName.has(name)||!groups.some(g=>g.name===name))err('Grupo indisponível: '+name);byName.set(name,list(r?.names,60).map(x=>text(x,100,true)))}
+ return groups.map(g=>{
+  const names=byName.get(g.name)||[];
+  if(names.length<g.min||names.length>g.max||new Set(names).size!==names.length)err(g.name+': escolha '+(g.min===g.max?'exatamente '+g.min:'de '+g.min+' a '+g.max)+' opção(ões)');
+  const items=names.map(n=>{const item=g.items.find(x=>x.name===n);if(!item)err('Opção indisponível em '+g.name);return item});
+  const prices=items.map(x=>Math.round(x.price*100)),sum=prices.reduce((n,x)=>n+x,0),charge=!items.length?0:g.rule==='highest'?Math.max(...prices):g.rule==='average'?Math.round(sum/items.length):sum;
+  return{group:g.name,items,charge:charge/100};
+ }).filter(g=>g.items.length);
+}
 const fields={stores:['name','slug','whatsapp','plan','description','logo_url','banner_url','color','address','eta','active','is_open','delivery_enabled','pickup_enabled','default_fee','min_order','payment_methods'],categories:['name','position'],products:['name','description','price','position','category_id','active','image_url','options'],zones:['name','fee']};
 function imageUrl(v,storeId,origin){v=text(v,2000);if(!v)return '';let u;try{u=new URL(v,origin)}catch{err('URL de imagem inválida')}if(u.protocol!=='https:'&&u.origin!==origin)err('Use uma URL HTTPS');if(u.origin===origin&&u.pathname.startsWith('/api/media/')&&!u.pathname.startsWith('/api/media/'+storeId+'/'))err('Imagem pertence a outra empresa',403);return u.href}
 function sanitize(table,body,storeId,origin,isAdmin=false,create=false){if(!body||typeof body!=='object'||Array.isArray(body))err('Dados inválidos');const ret={};for(const k of fields[table]){if(!Object.hasOwn(body,k))continue;const v=body[k];switch(k){
@@ -49,7 +76,7 @@ case 'default_fee':case 'min_order':case 'price':case 'fee':ret[k]=num(v);break;
 case 'position':ret[k]=int(v,100000);break;
 case 'category_id':ret[k]=v===null||v===''?null:id(v);break;
 case 'payment_methods':{const p=list(v,20).map(x=>text(x,80,true));if(!p.length)err('Informe uma forma de pagamento');ret[k]=JSON.stringify([...new Set(p)]);break}
-case 'options':{const opts=list(v).map(x=>({name:text(x?.name,100,true),price:num(x?.price,10000)}));if(new Set(opts.map(x=>x.name)).size!==opts.length)err('Adicionais duplicados');ret[k]=JSON.stringify(opts);break}
+case 'options':ret[k]=JSON.stringify(productOptions(v));break;
 }}if(create&&!ret.name)err('Nome obrigatório');if(create&&table==='stores'&&(!ret.slug||!ret.whatsapp))err('Link e WhatsApp obrigatórios');if(create&&table==='products'&&ret.price===undefined)err('Preço obrigatório');if(create&&table==='zones'&&ret.fee===undefined)err('Taxa obrigatória');return ret}
 function decode(row){if(!row)return null;const out={...row};for(const k of ['options','payment_methods','items'])if(typeof out[k]==='string'){try{out[k]=JSON.parse(out[k])}catch{out[k]=[]}}return out}
 function publicStore(s){const r=decode(s);delete r.plan;delete r.created_at;return r}
@@ -108,7 +135,13 @@ async function placeOrder(env,req,b){const s=await one(env,'SELECT * FROM stores
  const ls=list(o.items,50);if(!ls.length)err('Carrinho vazio');let subtotal=0;const items=[];
  // One indexed store query, not one DB query per cart item.
  const productIds=[...new Set(ls.map(x=>id(x.product_id)))];const products=await all(env,'SELECT * FROM products WHERE store_id=? AND active=1 AND id IN ('+productIds.map(()=>'?').join(',')+')',s.id,...productIds);
- for(const ln of ls){const p=decode(products.find(x=>x.id===ln.product_id));if(!p)err('Produto indisponível');const qty=int(ln.qty,20);if(qty<1)err('Quantidade inválida');const names=list(ln.extras||[],40).map(x=>text(x,100,true));if(new Set(names).size!==names.length)err('Adicional duplicado');const extras=names.map(n=>{const x=p.options.find(v=>v.name===n);if(!x)err('Adicional indisponível');return x});subtotal+=qty*(cents(p.price)+extras.reduce((n,x)=>n+cents(x.price),0));items.push({product_id:p.id,name:p.name,price:p.price,qty,extras,note:text(ln.note||'',250)});}
+ for(const ln of ls){const p=decode(products.find(x=>x.id===ln.product_id));if(!p)err('Produto indisponível');const qty=int(ln.qty,20);if(qty<1)err('Quantidade inválida');
+ const names=list(ln.extras||[],40).map(x=>text(x,100,true));if(new Set(names).size!==names.length)err('Adicional duplicado');
+ const extras=names.map(n=>{const x=config(p).extras.find(v=>v.name===n);if(!x)err('Adicional indisponível');return x});
+ const choices=orderChoices(p,ln.choices);
+ subtotal+=qty*(cents(p.price)+extras.reduce((n,x)=>n+cents(x.price),0)+choices.reduce((n,x)=>n+Math.round(x.charge*100),0));
+ items.push({product_id:p.id,name:productLabel(p),price:p.price,qty,extras,choices,note:text(ln.note||'',250)});}
+
  if(subtotal<cents(s.min_order))err('Pedido abaixo do valor mínimo');
  const token=uuid(),timestamp=now(),code=random(4).toUpperCase(),notes=text(o.notes||'',300),since=new Date(Date.now()-300000).toISOString();
  let result;try{result=await run(env,`INSERT INTO orders(id,store_id,tracking_token,code,created_at,updated_at,customer_name,customer_phone,fulfillment,zone_id,address,payment,notes,items,subtotal,delivery_fee,total)
@@ -122,7 +155,7 @@ async function placeOrder(env,req,b){const s=await one(env,'SELECT * FROM stores
 async function rpc(env,req,path){if(req.method!=='POST')err('Método inválido',405);const b=await body(req);
  if(path==='vd_public_menu')return json(await menu(env,b.p_slug));
  if(path==='vd_place_order')return json(await placeOrder(env,req,b),201);
- if(path==='vd_track_order'){const o=decode(await one(env,'SELECT code,status,fulfillment,total,items FROM orders WHERE tracking_token=?',id(b.p_token)));if(!o)return json(null);o.items=o.items.map(i=>({name:i.name,qty:i.qty}));return json(o)}
+ if(path==='vd_track_order'){const o=decode(await one(env,'SELECT code,status,fulfillment,total,items FROM orders WHERE tracking_token=?',id(b.p_token)));if(!o)return json(null);o.items=o.items.map(i=>({name:i.name,qty:i.qty,extras:(i.extras||[]).map(x=>({name:x.name})),choices:(i.choices||[]).map(g=>({group:g.group,items:g.items.map(x=>({name:x.name}))}))}));return json(o)}
  const u=await getUser(env,req);
  if(path==='vd_my_access'){const stores=u.role==='admin'?await all(env,'SELECT * FROM stores ORDER BY name'):await all(env,'SELECT s.* FROM stores s JOIN store_members m ON m.store_id=s.id WHERE m.user_id=? ORDER BY s.name',u.id);return json({admin:u.role==='admin',stores:stores.map(decode)})}
  if(path==='vd_assign_owner'){admin(u);const sid=id(b.p_store),e=email(b.p_email);await canManage(env,u,sid);let user=await one(env,'SELECT id,email,role,password_hash FROM users WHERE email=?',e);if(user?.role==='admin')err('Use uma conta de empresário diferente da conta administradora.');

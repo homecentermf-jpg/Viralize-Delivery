@@ -47,3 +47,15 @@ vm.runInContext('renderSetup()',context);
 assert.match(app.innerHTML,/name="new_password"/);
 console.log('PASS: derivação PBKDF2 no navegador e formulários de senha.');
 console.log('PASS: demonstração, cálculo, registro, mensagem WhatsApp, painel, status, produtos, isolamento demo e suspensão',result);
+
+const v4=vm.runInContext(`(()=>{
+ const p={id:'pizza',name:'Pizza',price:0,active:true,options:{version:2,size:'G',extras:[],groups:[{name:'Sabores',min:2,max:2,rule:'highest',items:[{name:'Calabresa',price:40},{name:'Frango',price:48},{name:'Portuguesa',price:45}]},{name:'Borda',min:0,max:1,rule:'sum',items:[{name:'Catupiry',price:7}]}]}};
+ const selection=[{group:'Sabores',names:['Calabresa','Frango']},{group:'Borda',names:['Catupiry']}];
+ const choices=resolveChoices(p,selection); const i={id:p.id,qty:2,name:productLabel(p),price:p.price,choices,extras:[]};
+ let blocked=0;for(const bad of [[{group:'Sabores',names:['Frango']}],[{group:'Sabores',names:['Calabresa','Frango','Portuguesa']}],[{group:'Sabores',names:['Frango','Frango']}]]){try{resolveChoices(p,bad)}catch{blocked++}}
+ const from=minimumPrice(p),total=orderCalc([i]).total,detail=itemDetails(i),valid=repriceCart([i],[p]).length,invalid=repriceCart([{...i,choices:[]}],[p]).length;
+ let html=groupEditor(p.options.groups[0]);
+ return {from,total,detail,blocked,valid,invalid,html}
+})()`,context);
+assert.equal(v4.from,45);assert.equal(v4.total,110);assert.equal(v4.blocked,3);assert.equal(v4.valid,1);assert.equal(v4.invalid,0);assert.match(v4.detail,/Calabresa \+ Frango/);assert.match(v4.html,/Máximo permitido/);
+console.log('PASS: V4 calculadora de sabores, mínimo/máximo, atualização de carrinho, editor e resumo.');

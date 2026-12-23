@@ -91,10 +91,44 @@ await patch('products',p.id,{image_url:''},owner);assert.equal(objects.size,0);
 sq.prepare('INSERT INTO media(key,store_id,created_at,bytes) VALUES(?,?,?,?)').run('quota-test',a.id,new Date().toISOString(),104857600);
 await req('media/'+a.id,{method:'POST',body:png,type:'image/png',session:owner,want:413});
 sq.prepare('DELETE FROM media WHERE key=?').run('quota-test');
+// V4: size-specific products, fixed/elective limits and authoritative pricing.
+const opts={version:2,size:'G',extras:[],groups:[
+ {name:'Sabores',min:2,max:2,rule:'highest',items:[{name:'Calabresa',price:40},{name:'Frango',price:48},{name:'Portuguesa',price:45}]},
+ {name:'Borda',min:0,max:1,rule:'sum',items:[{name:'Catupiry',price:7}]}
+]};
+const pizza=(await post('data/products',{store_id:a.id,name:'Pizza',price:0,options:opts},owner,201)).data[0];
+assert.equal(pizza.options.size,'G');
+const invalidOpts={...opts,groups:[{...opts.groups[0],max:4}]};
+await post('data/products',{store_id:a.id,name:'Inválido',price:0,options:invalidOpts},owner,400);
+const pastaOptions={version:2,size:'',extras:[],groups:[
+ {name:'Massa',min:1,max:1,rule:'sum',items:[{name:'Penne',price:0},{name:'Espaguete',price:0}]},
+ {name:'Ingredientes',min:0,max:5,rule:'sum',items:[{name:'Milho',price:0},{name:'Tomate',price:0},{name:'Frango',price:4},{name:'Bacon',price:3},{name:'Queijo',price:2},{name:'Cebola',price:0}]}
+]};
+const pasta=(await post('data/products',{store_id:a.id,name:'Monte seu macarrão',price:20,options:pastaOptions},owner,201)).data[0];
+const pizzaOrder=(choices,product=pizza,phone='85981110000')=>({p_slug:a.slug,p_order:{request_id:crypto.randomUUID(),customer_name:'Personalizado',customer_phone:phone,fulfillment:'pickup',payment:'Dinheiro',items:[{product_id:product.id,qty:1,extras:[],choices,price:0}]}});
+await post('rpc/vd_place_order',pizzaOrder([{group:'Sabores',names:['Calabresa']}]),null,400);
+await post('rpc/vd_place_order',pizzaOrder([{group:'Sabores',names:['Calabresa','Frango','Portuguesa']}]),null,400);
+await post('rpc/vd_place_order',pizzaOrder([{group:'Sabores',names:['Calabresa','Calabresa']}]),null,400);
+await post('rpc/vd_place_order',pizzaOrder([{group:'Sabores',names:['Calabresa','Inventado']}]),null,400);
+await post('rpc/vd_place_order',pizzaOrder([{group:'Sabores',names:['Calabresa','Frango']},{group:'Inventado',names:['Teste']}]),null,400);
+const selected=[{group:'Sabores',names:['Calabresa','Frango'],charge:0},{group:'Borda',names:['Catupiry']}];
+const pizzaResult=(await post('rpc/vd_place_order',pizzaOrder(selected),null,201)).data;
+assert.equal(pizzaResult.total,55);assert.equal(pizzaResult.items[0].name,'Pizza · G');assert.equal(pizzaResult.items[0].choices[0].charge,48);
+assert.deepEqual(pizzaResult.items[0].choices[0].items.map(x=>x.name),['Calabresa','Frango']);
+const pizzaTrack=(await post('rpc/vd_track_order',{p_token:pizzaResult.tracking_token})).data;
+assert.equal(pizzaTrack.items[0].choices[0].items[1].name,'Frango');
+await patch('products',pizza.id,{options:{...opts,groups:[{...opts.groups[0],rule:'average'},opts.groups[1]]}},owner);
+assert.equal((await post('rpc/vd_place_order',pizzaOrder(selected),null,201)).data.total,51);
+assert.equal((await get('orders',a.id,owner)).data.find(o=>o.id===pizzaResult.id).total,55);
+const pastaSelection=[{group:'Massa',names:['Penne']},{group:'Ingredientes',names:['Milho','Tomate','Frango','Bacon','Queijo']}];
+assert.equal((await post('rpc/vd_place_order',pizzaOrder(pastaSelection,pasta,'85981110001'),null,201)).data.total,29);
+await post('rpc/vd_place_order',pizzaOrder([{group:'Massa',names:['Penne']},{group:'Ingredientes',names:pastaOptions.groups[1].items.map(x=>x.name)}],pasta,'85981110001'),null,400);
+await post('rpc/vd_place_order',pizzaOrder([{group:'Ingredientes',names:['Milho','Tomate']}],pasta,'85981110001'),null,400);
 const members=(await post('rpc/vd_members',{p_store:a.id},admin)).data;
 await post('rpc/vd_revoke_owner',{p_store:a.id,p_user:members[0].id},admin);
 await get('orders',a.id,owner,403);
 await patch('stores',a.id,{active:false},admin);
 assert.equal((await post('rpc/vd_public_menu',{p_slug:a.slug})).data,null);
 await post('auth/logout',{},admin);await req('auth/session',{session:admin}).then(x=>assert.equal(x.data.authenticated,false));
+console.log('PASS: V4 pizza highest/average, pasta with 5 choices, exact limits, unknown/duplicate options, price validation and historical order snapshots');
 console.log('PASS: D1/SQLite schema, setup, password upgrade, repeat signin, password change, session, multiempresa, tenant isolation, server pricing, order status, media quota/cleanup, revocation, CSRF and suspension');
