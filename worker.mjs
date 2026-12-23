@@ -14,7 +14,14 @@ const hex=b=>Array.from(new Uint8Array(b),v=>v.toString(16).padStart(2,'0')).joi
 const sha=async(v)=>hex(await crypto.subtle.digest('SHA-256',te.encode(v)));
 function equal(a,b){if(typeof a!=='string'||typeof b!=='string'||a.length!==b.length)return false;let x=0;for(let i=0;i<a.length;i++)x|=a.charCodeAt(i)^b.charCodeAt(i);return x===0}
 function validateSecrets(env){if(typeof env.AUTH_SECRET!=='string'||env.AUTH_SECRET.length<32)err('Configure o Secret AUTH_SECRET (mínimo 32 caracteres aleatórios).',503)}
-async function keyHash(env,email,key){validateSecrets(env);const k=await crypto.subtle.importKey('raw',te.encode(env.AUTH_SECRET),{name:'HMAC',hash:'SHA-256'},false,['sign']);return hex(await crypto.subtle.sign('HMAC',k,te.encode('vd-access-v1:'+email+':'+key)))}
+// Password stretching runs in the HTTPS browser (PBKDF2-SHA256, 600k rounds).
+// The Worker accepts only its derived proof and stores a separately peppered verifier.
+// A proof is password-equivalent: never log or persist it on the client.
+async function authHmac(env,value){validateSecrets(env);const k=await crypto.subtle.importKey('raw',te.encode(env.AUTH_SECRET),{name:'HMAC',hash:'SHA-256'},false,['sign']);return hex(await crypto.subtle.sign('HMAC',k,te.encode(value)))}
+const passwordSalt=(env,e)=>authHmac(env,'vd-password-salt-v3:'+e);
+function proof(v){if(typeof v!=='string'||! /^[0-9a-f]{64}$/.test(v))err('Senha inválida ou versão do aplicativo desatualizada. Recarregue a página.');return v}
+async function passwordHash(env,e,v){return 'p3$'+await authHmac(env,'vd-password-verifier-v3:'+e+':'+proof(v))}
+const legacyHash=v=>typeof v==='string'&&(/^[0-9a-f]{64}$/.test(v)||v==='reset-required');
 function text(v,max=100,required=false){if(typeof v!=='string')err('Campo de texto inválido');v=v.trim();if(v.length>max||(required&&!v.length))err('Campo inválido ou muito longo');return v}
 function email(v){v=text(v,254,true).toLowerCase();if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v))err('E-mail inválido');return v}
 function phone(v,required=true){const n=text(v,30,required).replace(/\D/g,'');if((n.length<10&&required)||n.length>15)err('WhatsApp inválido');return n}
@@ -60,20 +67,32 @@ async function rate(env,key,limit,seconds){const h=await sha(key),t=Math.floor(D
 ON CONFLICT(key_hash) DO UPDATE SET count=CASE WHEN window_start<=? THEN 1 ELSE count+1 END,window_start=CASE WHEN window_start<=? THEN excluded.window_start ELSE window_start END RETURNING count`,h,t,t-seconds,t-seconds);if(row.count>limit)err('Muitas tentativas. Aguarde alguns minutos.',429)}
 const ip=req=>req.headers.get('CF-Connecting-IP')||'unknown';
 async function auth(env,req,path){validateSecrets(env);
- if(path==='session'&&req.method==='GET'){const u=await getUser(env,req,false);return json({authenticated:!!u,admin:u?.role==='admin'})}
+ if(path==='session'&&req.method==='GET'){const u=await getUser(env,req,false);return json({authenticated:!!u,admin:u?.role==='admin',email:u?.email||null})}
  if(req.method!=='POST')err('Método inválido',405);
  if(path==='logout'){const u=await getUser(env,req,false);if(u)await run(env,'DELETE FROM sessions WHERE token_hash=?',u.token_hash);return json({ok:true},200,{'Set-Cookie':clearCookie})}
  const b=await body(req);
+ // Same pseudorandom salt for this email regardless of account existence.
+ if(path==='salt')return json({salt:await passwordSalt(env,email(b.email))});
  if(path==='setup'){
-  await rate(env,'setup:'+ip(req),6,300);if(!env.BOOTSTRAP_KEY||env.BOOTSTRAP_KEY.length<24)err('Configure o Secret BOOTSTRAP_KEY antes da instalação.',503);
+  await rate(env,'setup-v3:'+ip(req),6,300);if(!env.BOOTSTRAP_KEY||env.BOOTSTRAP_KEY.length<24)err('Configure o Secret BOOTSTRAP_KEY antes da instalação.',503);
   const supplied=text(b.bootstrap_key,256,true);if(!equal(await sha(supplied),await sha(env.BOOTSTRAP_KEY)))err('Código de instalação inválido',403);
-  if(await one(env,"SELECT 1 FROM users WHERE role='admin'"))err('Administrador já criado. Use o painel.',409);
-  const e=email(b.email),key=random(24),user={id:uuid(),email:e,role:'admin'};
-  try{await run(env,'INSERT INTO users(id,email,password_hash,role,created_at) VALUES(?,?,?,?,?)',user.id,e,await keyHash(env,e,key),'admin',now())}catch{err('Administrador já criado ou e-mail em uso.',409)}
-  const token=await newSession(env,user);return json({authenticated:true,access_key:key,email:e},201,{'Set-Cookie':sessionCookie(token)});
+  const e=email(b.email),hash=await passwordHash(env,e,b.password_proof);
+  const existing=await one(env,"SELECT id,email,password_hash,role FROM users WHERE role='admin'");
+  let user;
+  if(existing){
+   // One-time migration of the pre-existing V2 admin. No deletion of data or membership.
+   if(existing.email.toLowerCase()!==e||!legacyHash(existing.password_hash))err('Administrador já possui senha. Use o painel.',409);
+   const result=await env.DB.batch([db(env,"UPDATE users SET password_hash=?,must_change=0 WHERE id=? AND role='admin' AND password_hash=?",hash,existing.id,existing.password_hash),db(env,'DELETE FROM sessions WHERE user_id=? AND EXISTS(SELECT 1 FROM users WHERE id=? AND password_hash=?)',existing.id,existing.id,hash)]);
+   if(!changes(result[0]))err('Administrador já atualizado. Use o painel.',409);
+   user=existing;
+  }else{
+   user={id:uuid(),email:e,role:'admin'};
+   try{await run(env,'INSERT INTO users(id,email,password_hash,role,created_at) VALUES(?,?,?,?,?)',user.id,e,hash,'admin',now())}catch{err('Administrador já criado ou e-mail em uso.',409)}
+  }
+  const token=await newSession(env,user);return json({authenticated:true,email:e,admin:true},201,{'Set-Cookie':sessionCookie(token)});
  }
- if(path==='signin'){const e=email(b.email),key=text(b.access_key,100,true);await rate(env,'login-ip:'+ip(req),30,300);await rate(env,'login-email:'+e,8,300);const u=await one(env,'SELECT id,email,password_hash,role FROM users WHERE email=?',e);const hash=await keyHash(env,e,key);if(!u||!equal(u.password_hash,hash))err('E-mail ou chave inválida',401);const token=await newSession(env,u);return json({authenticated:true,admin:u.role==='admin'},200,{'Set-Cookie':sessionCookie(token)})}
- if(path==='rotate'){const u=await getUser(env,req);await rate(env,'rotate:'+u.id,8,300);const old=text(b.access_key,100,true),record=await one(env,'SELECT password_hash FROM users WHERE id=?',u.id);if(!equal(record.password_hash,await keyHash(env,u.email,old)))err('Chave atual inválida',401);const key=random(24);await env.DB.batch([db(env,'UPDATE users SET password_hash=? WHERE id=?',await keyHash(env,u.email,key),u.id),db(env,'DELETE FROM sessions WHERE user_id=? AND token_hash<>?',u.id,u.token_hash)]);return json({access_key:key})}
+ if(path==='signin'){const e=email(b.email);await rate(env,'login-v3-ip:'+ip(req),30,300);await rate(env,'login-v3-email:'+e,8,300);const hash=await passwordHash(env,e,b.password_proof);const u=await one(env,'SELECT id,email,password_hash,role FROM users WHERE email=?',e);if(!u||!equal(u.password_hash,hash))err('E-mail ou senha inválida. Se seu acesso era por chave, solicite uma nova senha à Viralize.',401);const token=await newSession(env,u);return json({authenticated:true,email:u.email,admin:u.role==='admin'},200,{'Set-Cookie':sessionCookie(token)})}
+ if(path==='rotate'){const u=await getUser(env,req);await rate(env,'rotate-v3:'+u.id,8,300);const old=await passwordHash(env,u.email,b.password_proof),record=await one(env,'SELECT password_hash FROM users WHERE id=?',u.id);if(!equal(record?.password_hash,old))err('Senha atual inválida',400);const hash=await passwordHash(env,u.email,b.new_password_proof);if(equal(old,hash))err('Escolha uma senha diferente da atual');const result=await env.DB.batch([db(env,'UPDATE users SET password_hash=?,must_change=0 WHERE id=? AND password_hash=?',hash,u.id,old),db(env,'DELETE FROM sessions WHERE user_id=? AND token_hash<>? AND EXISTS(SELECT 1 FROM users WHERE id=? AND password_hash=?)',u.id,u.token_hash,u.id,hash)]);if(!changes(result[0]))err('A senha foi alterada. Entre novamente.',409);return json({ok:true})}
  err('Rota não encontrada',404)
 }
 async function menu(env,s){const st=await one(env,'SELECT * FROM stores WHERE slug=? AND active=1',slug(s));if(!st)return null;const [categories,products,zones]=await Promise.all([all(env,'SELECT * FROM categories WHERE store_id=? ORDER BY position,name',st.id),all(env,'SELECT * FROM products WHERE store_id=? AND active=1 ORDER BY position,name',st.id),all(env,'SELECT * FROM zones WHERE store_id=? ORDER BY name',st.id)]);return{store:publicStore(st),categories,products:products.map(decode),zones}}
@@ -106,10 +125,11 @@ async function rpc(env,req,path){if(req.method!=='POST')err('Método inválido',
  if(path==='vd_track_order'){const o=decode(await one(env,'SELECT code,status,fulfillment,total,items FROM orders WHERE tracking_token=?',id(b.p_token)));if(!o)return json(null);o.items=o.items.map(i=>({name:i.name,qty:i.qty}));return json(o)}
  const u=await getUser(env,req);
  if(path==='vd_my_access'){const stores=u.role==='admin'?await all(env,'SELECT * FROM stores ORDER BY name'):await all(env,'SELECT s.* FROM stores s JOIN store_members m ON m.store_id=s.id WHERE m.user_id=? ORDER BY s.name',u.id);return json({admin:u.role==='admin',stores:stores.map(decode)})}
- if(path==='vd_assign_owner'){admin(u);const sid=id(b.p_store),e=email(b.p_email);await canManage(env,u,sid);let user=await one(env,'SELECT id,email,role FROM users WHERE email=?',e);if(user?.role==='admin')err('Use uma conta de empresário diferente da conta administradora.');let key=null;
-  if(!user){user={id:uuid(),email:e};key=random(24);await env.DB.batch([db(env,'INSERT INTO users(id,email,password_hash,role,created_at) VALUES(?,?,?,?,?)',user.id,e,await keyHash(env,e,key),'owner',now()),db(env,'INSERT INTO store_members(store_id,user_id) VALUES(?,?)',sid,user.id)])}
-  else{await run(env,'INSERT OR IGNORE INTO store_members(store_id,user_id) VALUES(?,?)',sid,user.id);if(b.reset_key===true){key=random(24);await env.DB.batch([db(env,'UPDATE users SET password_hash=? WHERE id=? AND role=?',await keyHash(env,e,key),user.id,'owner'),db(env,'DELETE FROM sessions WHERE user_id=?',user.id)])}}
-  return json({email:e,access_key:key,linked:true})
+ if(path==='vd_assign_owner'){admin(u);const sid=id(b.p_store),e=email(b.p_email);await canManage(env,u,sid);let user=await one(env,'SELECT id,email,role,password_hash FROM users WHERE email=?',e);if(user?.role==='admin')err('Use uma conta de empresário diferente da conta administradora.');
+  const hash=b.password_proof==null?null:await passwordHash(env,e,b.password_proof);
+  if(!user){if(!hash)err('Defina uma senha para a nova conta.');user={id:uuid(),email:e};await env.DB.batch([db(env,'INSERT INTO users(id,email,password_hash,role,created_at) VALUES(?,?,?,?,?)',user.id,e,hash,'owner',now()),db(env,'INSERT INTO store_members(store_id,user_id) VALUES(?,?)',sid,user.id)])}
+  else{if(!hash&&legacyHash(user.password_hash))err('Esta conta ainda usa chave. Defina uma senha.');if(hash){await env.DB.batch([db(env,'INSERT OR IGNORE INTO store_members(store_id,user_id) VALUES(?,?)',sid,user.id),db(env,"UPDATE users SET password_hash=?,must_change=0 WHERE id=? AND role='owner'",hash,user.id),db(env,'DELETE FROM sessions WHERE user_id=?',user.id)])}else await run(env,'INSERT OR IGNORE INTO store_members(store_id,user_id) VALUES(?,?)',sid,user.id)}
+  return json({email:e,linked:true,password_updated:!!hash})
  }
  if(path==='vd_members'){admin(u);const sid=id(b.p_store);await canManage(env,u,sid);return json(await all(env,'SELECT u.email,u.id FROM users u JOIN store_members m ON m.user_id=u.id WHERE m.store_id=?',sid))}
  if(path==='vd_revoke_owner'){admin(u);const sid=id(b.p_store),who=id(b.p_user);await canManage(env,u,sid);await run(env,'DELETE FROM store_members WHERE store_id=? AND user_id=?',sid,who);return json({ok:true})}

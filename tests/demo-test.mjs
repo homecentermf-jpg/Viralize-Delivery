@@ -1,10 +1,10 @@
 import fs from 'node:fs';
 import vm from 'node:vm';
 import assert from 'node:assert/strict';
-import {webcrypto} from 'node:crypto';
+import {webcrypto,pbkdf2Sync} from 'node:crypto';
 const db=new Map(),app={innerHTML:''};
 const document={querySelector:s=>s==='#app'?app:null,addEventListener:()=>{},documentElement:{style:{setProperty:()=>{}}}};
-const context=vm.createContext({console,window:{VIRALIZE_CONFIG:{},addEventListener:()=>{}},document,navigator:{},location:{origin:'https://example.test',protocol:'http:',pathname:'/'},localStorage:{getItem:k=>db.get(k)||null,setItem:(k,v)=>db.set(k,v)},crypto:webcrypto,URL,Intl,Date,setTimeout,clearTimeout,setInterval,clearInterval,confirm:()=>true});
+const context=vm.createContext({console,window:{VIRALIZE_CONFIG:{},addEventListener:()=>{}},document,navigator:{},location:{origin:'https://example.test',protocol:'http:',pathname:'/'},localStorage:{getItem:k=>db.get(k)||null,setItem:(k,v)=>db.set(k,v)},crypto:webcrypto,TextEncoder,fetch:async()=>({ok:true,text:async()=>JSON.stringify({salt:'11'.repeat(32)})}),URL,Intl,Date,setTimeout,clearTimeout,setInterval,clearInterval,confirm:()=>true});
 const code=fs.readFileSync(new URL('../public/app.js',import.meta.url),'utf8').replace(/loadRoute\(\);\s*$/,'');
 vm.runInContext(code,context);
 const result=await vm.runInContext(`(async()=>{
@@ -39,4 +39,11 @@ const result=await vm.runInContext(`(async()=>{
  return {total:calc.total,status:tracking.status,orders:d.orders.length,products:d.products.length};
 })()`,context);
 assert.equal(result.status,'accepted');
+const browserProof=await vm.runInContext("passwordProof('test@example.com','Senha forte de teste 2026!')",context);
+assert.equal(browserProof,pbkdf2Sync('Senha forte de teste 2026!',Buffer.from('11'.repeat(32),'hex'),600000,32,'sha256').toString('hex'));
+vm.runInContext('renderAuth()',context);
+assert.match(app.innerHTML,/name="password"/);assert.doesNotMatch(app.innerHTML,/48 caracteres/);
+vm.runInContext('renderSetup()',context);
+assert.match(app.innerHTML,/name="new_password"/);
+console.log('PASS: derivação PBKDF2 no navegador e formulários de senha.');
 console.log('PASS: demonstração, cálculo, registro, mensagem WhatsApp, painel, status, produtos, isolamento demo e suspensão',result);
