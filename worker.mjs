@@ -58,7 +58,7 @@ function orderChoices(p,v){
   return{group:g.name,items,charge:charge/100};
  }).filter(g=>g.items.length);
 }
-const fields={stores:['name','slug','whatsapp','plan','description','logo_url','banner_url','color','address','eta','active','is_open','delivery_enabled','pickup_enabled','default_fee','min_order','payment_methods'],categories:['name','position'],products:['name','description','price','position','category_id','active','image_url','options'],zones:['name','fee']};
+const fields={stores:['name','slug','whatsapp','plan','description','logo_url','banner_url','color','address','eta','active','is_open','delivery_enabled','pickup_enabled','default_fee','min_order','payment_methods','open_time','close_time','closed_days','free_over'],categories:['name','position'],products:['name','description','price','position','category_id','active','image_url','options'],zones:['name','fee']};
 function imageUrl(v,storeId,origin){v=text(v,2000);if(!v)return '';let u;try{u=new URL(v,origin)}catch{err('URL de imagem inválida')}if(u.protocol!=='https:'&&u.origin!==origin)err('Use uma URL HTTPS');if(u.origin===origin&&u.pathname.startsWith('/api/media/')&&!u.pathname.startsWith('/api/media/'+storeId+'/'))err('Imagem pertence a outra empresa',403);return u.href}
 function sanitize(table,body,storeId,origin,isAdmin=false,create=false){if(!body||typeof body!=='object'||Array.isArray(body))err('Dados inválidos');const ret={};for(const k of fields[table]){if(!Object.hasOwn(body,k))continue;const v=body[k];switch(k){
 case 'name':ret[k]=text(v,table==='categories'?70:100,true);break;
@@ -72,7 +72,9 @@ case 'color':if(!/^#[a-fA-F0-9]{6}$/.test(v))err('Cor inválida');ret[k]=v;break
 case 'address':ret[k]=text(v,250);break;
 case 'eta':ret[k]=text(v,60);break;
 case 'is_open':case 'delivery_enabled':case 'pickup_enabled':ret[k]=bool(v);break;
-case 'default_fee':case 'min_order':case 'price':case 'fee':ret[k]=num(v);break;
+case 'open_time':case 'close_time':{const t=text(v,5);if(t&&!/^([01]\d|2[0-3]):[0-5]\d$/.test(t))err('Horário inválido');ret[k]=t;break}
+case 'closed_days':{const t=text(v,20);if(!/^([0-6](,[0-6])*)?$/.test(t))err('Dias fechados: use números de 0 a 6');ret[k]=t;break}
+case 'free_over':case 'default_fee':case 'min_order':case 'price':case 'fee':ret[k]=num(v);break;
 case 'position':ret[k]=int(v,100000);break;
 case 'category_id':ret[k]=v===null||v===''?null:id(v);break;
 case 'payment_methods':{const p=list(v,20).map(x=>text(x,80,true));if(!p.length)err('Informe uma forma de pagamento');ret[k]=JSON.stringify([...new Set(p)]);break}
@@ -122,10 +124,11 @@ async function auth(env,req,path){validateSecrets(env);
  if(path==='rotate'){const u=await getUser(env,req);await rate(env,'rotate-v3:'+u.id,8,300);const old=await passwordHash(env,u.email,b.password_proof),record=await one(env,'SELECT password_hash FROM users WHERE id=?',u.id);if(!equal(record?.password_hash,old))err('Senha atual inválida',400);const hash=await passwordHash(env,u.email,b.new_password_proof);if(equal(old,hash))err('Escolha uma senha diferente da atual');const result=await env.DB.batch([db(env,'UPDATE users SET password_hash=?,must_change=0 WHERE id=? AND password_hash=?',hash,u.id,old),db(env,'DELETE FROM sessions WHERE user_id=? AND token_hash<>? AND EXISTS(SELECT 1 FROM users WHERE id=? AND password_hash=?)',u.id,u.token_hash,u.id,hash)]);if(!changes(result[0]))err('A senha foi alterada. Entre novamente.',409);return json({ok:true})}
  err('Rota não encontrada',404)
 }
-async function menu(env,s){const st=await one(env,'SELECT * FROM stores WHERE slug=? AND active=1',slug(s));if(!st)return null;const [categories,products,zones]=await Promise.all([all(env,'SELECT * FROM categories WHERE store_id=? ORDER BY position,name',st.id),all(env,'SELECT * FROM products WHERE store_id=? AND active=1 ORDER BY position,name',st.id),all(env,'SELECT * FROM zones WHERE store_id=? ORDER BY name',st.id)]);return{store:publicStore(st),categories,products:products.map(decode),zones}}
+export function withinHours(s,date=new Date()){const l=new Date(date.getTime()-3*3600000),now=l.getUTCHours()*60+l.getUTCMinutes(),mins=t=>+t.slice(0,2)*60 + +t.slice(3);let day=l.getUTCDay(),open=true;if(s.open_time&&s.close_time){const a=mins(s.open_time),b=mins(s.close_time);if(a<b)open=now>=a&&now<b;else if(a>b){open=now>=a||now<b;if(now<b)day=(day+6)%7}}return open&&!String(s.closed_days||'').split(',').includes(String(day))}
+async function menu(env,s){const st=await one(env,'SELECT * FROM stores WHERE slug=? AND active=1',slug(s));if(!st)return null;const [categories,products,zones]=await Promise.all([all(env,'SELECT * FROM categories WHERE store_id=? ORDER BY position,name',st.id),all(env,'SELECT * FROM products WHERE store_id=? AND active=1 ORDER BY position,name',st.id),all(env,'SELECT * FROM zones WHERE store_id=? ORDER BY name',st.id)]);return{store:{...publicStore(st),is_open:!!st.is_open&&withinHours(st),free_over:st.free_over||0},categories,products:products.map(decode),zones}}
 const cents=v=>Math.round(num(Number(v))*100);
 async function placeOrder(env,req,b){const s=await one(env,'SELECT * FROM stores WHERE slug=? AND active=1 AND is_open=1',slug(b.p_slug));if(!s)err('Estabelecimento fechado ou indisponível');
- const o=b.p_order;if(!o||typeof o!=='object')err('Pedido inválido');const customer=text(o.customer_name,100,true),ph=phone(o.customer_phone),mode=o.fulfillment;const orderId=o.request_id?id(o.request_id):uuid();const earlier=await one(env,'SELECT * FROM orders WHERE id=?',orderId);if(earlier){if(earlier.store_id!==s.id||earlier.customer_phone!==ph)err('Identificador de pedido inválido',409);return decode(earlier);}
+ const o=b.p_order;if(!o||typeof o!=='object')err('Pedido inválido');if(!withinHours(s))err('Estabelecimento fechado neste horário');const customer=text(o.customer_name,100,true),ph=phone(o.customer_phone),mode=o.fulfillment;const orderId=o.request_id?id(o.request_id):uuid();const earlier=await one(env,'SELECT * FROM orders WHERE id=?',orderId);if(earlier){if(earlier.store_id!==s.id||earlier.customer_phone!==ph)err('Identificador de pedido inválido',409);return decode(earlier);}
  if(!['delivery','pickup'].includes(mode)||mode==='delivery'&&!s.delivery_enabled||mode==='pickup'&&!s.pickup_enabled)err('Modalidade indisponível');
  const pm=decode(s).payment_methods,pay=text(o.payment,80,true);if(!pm.includes(pay))err('Forma de pagamento indisponível');
  await rate(env,'order-ip:'+ip(req)+':'+s.id,25,300);
@@ -142,7 +145,7 @@ async function placeOrder(env,req,b){const s=await one(env,'SELECT * FROM stores
  subtotal+=qty*(cents(p.price)+extras.reduce((n,x)=>n+cents(x.price),0)+choices.reduce((n,x)=>n+Math.round(x.charge*100),0));
  items.push({product_id:p.id,name:productLabel(p),price:p.price,qty,extras,choices,note:text(ln.note||'',250)});}
 
- if(subtotal<cents(s.min_order))err('Pedido abaixo do valor mínimo');
+ if(subtotal<cents(s.min_order))err('Pedido abaixo do valor mínimo');if(s.free_over>0&&subtotal>=cents(s.free_over))fee=0;
  const token=uuid(),timestamp=now(),code=random(4).toUpperCase(),notes=text(o.notes||'',300),since=new Date(Date.now()-300000).toISOString();
  let result;try{result=await run(env,`INSERT INTO orders(id,store_id,tracking_token,code,created_at,updated_at,customer_name,customer_phone,fulfillment,zone_id,address,payment,notes,items,subtotal,delivery_fee,total)
  SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE
