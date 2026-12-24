@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import {pbkdf2Sync,createHmac} from 'node:crypto';
 import worker from '../worker.mjs';
-const sq=new DatabaseSync(':memory:');sq.exec(fs.readFileSync(new URL('../migrations/0001_initial.sql',import.meta.url),'utf8')+['0002_horarios_frete','0003_cupons','0004_gestao'].map(n=>fs.readFileSync(new URL('../migrations/'+n+'.sql',import.meta.url),'utf8')).join(''));
+const sq=new DatabaseSync(':memory:');sq.exec(fs.readFileSync(new URL('../migrations/0001_initial.sql',import.meta.url),'utf8')+['0002_horarios_frete','0003_cupons','0004_gestao','0005_etapas789'].map(n=>fs.readFileSync(new URL('../migrations/'+n+'.sql',import.meta.url),'utf8')).join(''));
 class Statement{constructor(sql,values=[]){this.sql=sql;this.values=values}bind(...v){return new Statement(this.sql,v)}async first(){return sq.prepare(this.sql).get(...this.values)||null}async all(){return{results:sq.prepare(this.sql).all(...this.values)}}async run(){return{meta:{changes:Number(sq.prepare(this.sql).run(...this.values).changes)}}}}
 const objects=new Map();
 const env={DB:{prepare:(s)=>new Statement(s),batch:async(ss)=>{sq.exec('BEGIN');try{const results=[];for(const st of ss)results.push(await st.run());sq.exec('COMMIT');return results}catch(e){sq.exec('ROLLBACK');throw e}}},MEDIA:{async put(k,b,o){objects.set(k,{body:b,httpMetadata:o.httpMetadata})},async get(k){return objects.get(k)||null},async delete(k){objects.delete(k)}},AUTH_SECRET:'test-auth-secret-'+ 'x'.repeat(40),BOOTSTRAP_KEY:'test-bootstrap-key-'+ 'x'.repeat(40),ASSETS:{fetch:()=>new Response('static')}};
@@ -134,7 +134,7 @@ await m('cash_open',{value:100});await m('tab_new',{label:'Mesa 1'});const t=(aw
 const pid=sq.prepare('SELECT id FROM products WHERE store_id=?').get(a.id).id;
 await m('tab_add',{tab:t.id,product:pid,qty:2,price:10});await m('tab_close',{tab:t.id,payment:'Dinheiro'});
 const r=await m('report');assert.ok(r.today.total.v>=20);assert.ok(r.cash.expected>=120);await m('cash_close',{value:r.cash.expected});
-assert.equal((await m('cashback',{phone:'85999998888'})).balance,0);await m('redeem',{phone:'85999998888',value:5},400);console.log('PASS: gestão')}
+assert.equal((await m('cashback',{phone:'85999998888'})).balance,0);await m('redeem',{phone:'85999998888',value:5},400);await m('stock',{product:pid,value:3});assert.equal((await m('stocks')).rows.find(x=>x.id===pid).stock,3);await m('couriers');assert.ok((await m('export')).rows.length);console.log('PASS: gestão')}
 await post('auth/logout',{},admin);await req('auth/session',{session:admin}).then(x=>assert.equal(x.data.authenticated,false));
 console.log('PASS: V4 pizza highest/average, pasta with 5 choices, exact limits, unknown/duplicate options, price validation and historical order snapshots');
 console.log('PASS: D1/SQLite schema, setup, password upgrade, repeat signin, password change, session, multiempresa, tenant isolation, server pricing, order status, media quota/cleanup, revocation, CSRF and suspension');
