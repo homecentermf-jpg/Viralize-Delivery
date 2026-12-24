@@ -58,7 +58,7 @@ function orderChoices(p,v){
   return{group:g.name,items,charge:charge/100};
  }).filter(g=>g.items.length);
 }
-const fields={stores:['name','slug','whatsapp','plan','description','logo_url','banner_url','color','address','eta','active','is_open','delivery_enabled','pickup_enabled','default_fee','min_order','payment_methods','open_time','close_time','closed_days','free_over','coupons'],categories:['name','position'],products:['name','description','price','position','category_id','active','image_url','options'],zones:['name','fee']};
+const fields={stores:['name','slug','whatsapp','plan','description','logo_url','banner_url','color','address','eta','active','is_open','delivery_enabled','pickup_enabled','default_fee','min_order','payment_methods','open_time','close_time','closed_days','free_over','coupons','cashback_pct'],categories:['name','position'],products:['name','description','price','position','category_id','active','image_url','options'],zones:['name','fee']};
 function imageUrl(v,storeId,origin){v=text(v,2000);if(!v)return '';let u;try{u=new URL(v,origin)}catch{err('URL de imagem inválida')}if(u.protocol!=='https:'&&u.origin!==origin)err('Use uma URL HTTPS');if(u.origin===origin&&u.pathname.startsWith('/api/media/')&&!u.pathname.startsWith('/api/media/'+storeId+'/'))err('Imagem pertence a outra empresa',403);return u.href}
 function sanitize(table,body,storeId,origin,isAdmin=false,create=false){if(!body||typeof body!=='object'||Array.isArray(body))err('Dados inválidos');const ret={};for(const k of fields[table]){if(!Object.hasOwn(body,k))continue;const v=body[k];switch(k){
 case 'name':ret[k]=text(v,table==='categories'?70:100,true);break;
@@ -75,6 +75,7 @@ case 'is_open':case 'delivery_enabled':case 'pickup_enabled':ret[k]=bool(v);brea
 case 'open_time':case 'close_time':{const t=text(v,5);if(t&&!/^([01]\d|2[0-3]):[0-5]\d$/.test(t))err('Horário inválido');ret[k]=t;break}
 case 'coupons':ret[k]=text(v,1000);break;
 case 'closed_days':{const t=text(v,20);if(!/^([0-6](,[0-6])*)?$/.test(t))err('Dias fechados: use números de 0 a 6');ret[k]=t;break}
+case 'cashback_pct':ret[k]=Math.min(num(v),50);break;
 case 'free_over':case 'default_fee':case 'min_order':case 'price':case 'fee':ret[k]=num(v);break;
 case 'position':ret[k]=int(v,100000);break;
 case 'category_id':ret[k]=v===null||v===''?null:id(v);break;
@@ -158,12 +159,30 @@ async function placeOrder(env,req,b){const s=await one(env,'SELECT * FROM stores
  if(!changes(result))err('Loja indisponível ou muitas tentativas de pedido.',429);
  return decode(await one(env,'SELECT * FROM orders WHERE id=?',orderId))
 }
+async function mgmt(env,sid,b){const a=b.action,money=v=>Math.round(num(Number(v))*100)/100;
+ const openCash=()=>one(env,'SELECT * FROM cash_sessions WHERE store_id=? AND closed_at IS NULL',sid);
+ const sales="SELECT total,payment,updated_at AS at FROM orders WHERE store_id=?1 AND status='delivered' UNION ALL SELECT total,payment,closed_at FROM tabs WHERE store_id=?1 AND closed_at IS NOT NULL";
+ const expected=async c=>money(c.opening+(await one(env,`SELECT coalesce(sum(total),0) v FROM (${sales}) WHERE payment LIKE 'Dinheiro%' AND at>=?2`,sid,c.opened_at)).v);
+ if(a==='report'){const period=async days=>{const since=new Date(Date.now()-3*3600000-(days-1)*86400000).toISOString().slice(0,10);return{total:await one(env,`SELECT count(*) n,coalesce(sum(total),0) v FROM (${sales}) WHERE date(at,'-3 hours')>=?2`,sid,since),pay:await all(env,`SELECT payment,sum(total) v FROM (${sales}) WHERE date(at,'-3 hours')>=?2 GROUP BY payment`,sid,since)}};
+  const rows=await all(env,"SELECT items FROM orders WHERE store_id=?1 AND status='delivered' AND created_at>=?2 UNION ALL SELECT items FROM tabs WHERE store_id=?1 AND closed_at>=?2",sid,new Date(Date.now()-30*86400000).toISOString()),top={};for(const r of rows)for(const i of JSON.parse(r.items))top[i.name]=(top[i.name]||0)+i.qty;
+  const c=await openCash();return{today:await period(1),month:await period(30),top:Object.entries(top).sort((x,y)=>y[1]-x[1]).slice(0,5),cash:c?{opening:c.opening,expected:await expected(c)}:null,rating:await one(env,'SELECT count(*) n,avg(stars) v FROM reviews WHERE store_id=?',sid)}}
+ if(a==='cash_open'){if(await openCash())err('Já existe um caixa aberto');await run(env,'INSERT INTO cash_sessions(id,store_id,opened_at,opening) VALUES(?,?,?,?)',uuid(),sid,now(),money(b.value))}
+ if(a==='cash_close'){const c=await openCash();if(!c)err('Nenhum caixa aberto');const e=await expected(c),v=money(b.value);await run(env,'UPDATE cash_sessions SET closed_at=?,counted=?,expected=? WHERE id=?',now(),v,e,c.id);return{expected:e,difference:money(Math.abs(v-e))*(v<e?-1:1)}}
+ if(a==='tab_new')await run(env,'INSERT INTO tabs(id,store_id,label,opened_at) VALUES(?,?,?,?)',uuid(),sid,text(b.label,40,true),now());
+ if(a==='tab_add'||a==='tab_close'){const t=await one(env,'SELECT * FROM tabs WHERE id=? AND store_id=? AND closed_at IS NULL',id(b.tab),sid);if(!t)err('Comanda não encontrada');
+  if(a==='tab_close')await run(env,'UPDATE tabs SET payment=?,closed_at=? WHERE id=?',text(b.payment,80,true),now(),t.id);
+  else{const p=await one(env,'SELECT name,price FROM products WHERE id=? AND store_id=?',id(b.product),sid),q=Number(b.qty);if(!p||!Number.isInteger(q)||q<1||q>99)err('Item inválido');const price=money(b.price),items=[...JSON.parse(t.items),{name:p.name,qty:q,price}];if(items.length>100)err('Comanda cheia');await run(env,'UPDATE tabs SET items=?,total=? WHERE id=?',JSON.stringify(items),money(items.reduce((n,i)=>n+i.qty*i.price,0)),t.id)}}
+ if(a==='cashback'||a==='redeem'){const ph=phone(b.phone),pct=(await one(env,'SELECT cashback_pct v FROM stores WHERE id=?',sid)).v;const bal=async()=>{const e=(await one(env,"SELECT coalesce(sum(CAST((subtotal-discount)*? AS INTEGER)),0) v FROM orders WHERE store_id=? AND customer_phone=? AND status='delivered'",pct,sid,ph)).v,r=(await one(env,'SELECT coalesce(sum(amount),0) v FROM redemptions WHERE store_id=? AND phone=?',sid,ph)).v;return Math.round(e-r*100)/100};
+  if(a==='redeem'){const v=money(b.value);if(!v||v>await bal())err('Saldo insuficiente');await run(env,'INSERT INTO redemptions VALUES(?,?,?,?,?)',uuid(),sid,ph,v,now())}return{balance:await bal()}}
+ return{tabs:(await all(env,'SELECT * FROM tabs WHERE store_id=? AND closed_at IS NULL ORDER BY opened_at',sid)).map(decode)}}
 async function rpc(env,req,path){if(req.method!=='POST')err('Método inválido',405);const b=await body(req);
  if(path==='vd_public_menu')return json(await menu(env,b.p_slug));
  if(path==='vd_coupon'){const s=await one(env,'SELECT * FROM stores WHERE slug=? AND active=1',slug(b.p_slug));if(!s)err('Estabelecimento indisponível');await rate(env,'coupon:'+ip(req)+':'+s.id,20,300);return json({discount:couponCents(s,b.p_code,cents(b.p_subtotal))/100})}
  if(path==='vd_place_order')return json(await placeOrder(env,req,b),201);
  if(path==='vd_track_order'){const o=decode(await one(env,'SELECT code,status,fulfillment,total,items FROM orders WHERE tracking_token=?',id(b.p_token)));if(!o)return json(null);o.items=o.items.map(i=>({name:i.name,qty:i.qty,extras:(i.extras||[]).map(x=>({name:x.name})),choices:(i.choices||[]).map(g=>({group:g.group,items:g.items.map(x=>({name:x.name}))}))}));return json(o)}
+ if(path==='vd_review'){const o=await one(env,"SELECT id,store_id FROM orders WHERE tracking_token=? AND status='delivered'",id(b.p_token));if(!o)err('Avalie após a entrega');const n=Number(b.p_stars);if(![1,2,3,4,5].includes(n))err('Nota inválida');await run(env,'INSERT OR REPLACE INTO reviews VALUES(?,?,?,?)',o.id,o.store_id,n,now());return json({ok:true})}
  const u=await getUser(env,req);
+ if(path==='vd_mgmt'){const sid=id(b.p_store);await canManage(env,u,sid);return json(await mgmt(env,sid,b))}
  if(path==='vd_my_access'){const stores=u.role==='admin'?await all(env,'SELECT * FROM stores ORDER BY name'):await all(env,'SELECT s.* FROM stores s JOIN store_members m ON m.store_id=s.id WHERE m.user_id=? ORDER BY s.name',u.id);return json({admin:u.role==='admin',stores:stores.map(decode)})}
  if(path==='vd_assign_owner'){admin(u);const sid=id(b.p_store),e=email(b.p_email);await canManage(env,u,sid);let user=await one(env,'SELECT id,email,role,password_hash FROM users WHERE email=?',e);if(user?.role==='admin')err('Use uma conta de empresário diferente da conta administradora.');
   const hash=b.password_proof==null?null:await passwordHash(env,e,b.password_proof);
